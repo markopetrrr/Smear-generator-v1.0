@@ -11,334 +11,284 @@ bl_info = {
 import bpy
 
 
-def build_smear_group(target_obj):
-    tree = bpy.data.node_groups.new("Smear", "GeometryNodeTree")
-    nodes = tree.nodes
-    links = tree.links
+def add_node(tree, node_type, x, y, **settings):
+    node = tree.nodes.new(node_type)
+    node.location = (x, -y)
+    for key, value in settings.items():
+        setattr(node, key, value)
+    return node
 
-    # ---------------- Interface ----------------
-    iface = tree.interface
-    iface.new_socket("Geometry", in_out='INPUT', socket_type='NodeSocketGeometry')
-    drag = iface.new_socket("Drag", in_out='INPUT', socket_type='NodeSocketFloat')
-    drag.default_value = 1.0
-    zfight = iface.new_socket("Zfighting", in_out='INPUT', socket_type='NodeSocketFloat')
-    zfight.default_value = 0.12
-    lifetime = iface.new_socket("Lifetime", in_out='INPUT', socket_type='NodeSocketFloat')
-    lifetime.default_value = 0.5      # seconds a duplicate lives
-    spawn_speed = iface.new_socket("Spawn Speed", in_out='INPUT', socket_type='NodeSocketFloat')
-    spawn_speed.default_value = 0.05  # duplicates only spawn on points moving faster than this per frame
-    stretch_in = iface.new_socket("Stretch", in_out='INPUT', socket_type='NodeSocketFloat')
-    stretch_in.default_value = 2.0    # how far duplicates are smeared along the motion
-    iface.new_socket("Geometry", in_out='OUTPUT', socket_type='NodeSocketGeometry')
-    iface.new_socket("Geometry", in_out='OUTPUT', socket_type='NodeSocketGeometry')
 
-    def N(idname, x, y, label=None):
-        node = nodes.new(idname)
-        node.location = (x, -y)
-        if label:
-            node.label = label
-        return node
+def vector_math(tree, operation, x, y):
+    return add_node(tree, "ShaderNodeVectorMath", x, y, operation=operation)
 
-    L = lambda a, b: links.new(a, b)
 
-    def sk(node, name, side="inputs"):
-        """Return the currently enabled socket with this name (type-dependent sockets share names)."""
-        socks = getattr(node, side)
-        for s in socks:
-            if s.name == name and getattr(s, "enabled", True):
-                return s
-        return socks[name]
+def math_node(tree, operation, x, y, clamp=False):
+    return add_node(tree, "ShaderNodeMath", x, y, operation=operation, use_clamp=clamp)
 
-    # ---------------- Object Info (start of the nodes) ----------------
-    obj_info = N("GeometryNodeObjectInfo", 0, 460)
-    obj_info.transform_space = 'RELATIVE'
-    obj_info.inputs["Object"].default_value = target_obj
-    obj_info.inputs["As Instance"].default_value = False
 
-    # ---------------- Simulation zone ----------------
-    sim_in = N("GeometryNodeSimulationInput", 205, 415)
-    sim_out = N("GeometryNodeSimulationOutput", 495, 430)
-    sim_in.pair_with_output(sim_out)
-    sim_out.state_items.new('GEOMETRY', "Trails")   # second state: the spawned duplicates
+def compare(tree, operation, x, y):
+    return add_node(tree, "FunctionNodeCompare", x, y, data_type='FLOAT', operation=operation)
 
-    pos_sim = N("GeometryNodeInputPosition", 205, 465)
 
-    store = N("GeometryNodeStoreNamedAttribute", 295, 415)
-    store.data_type = 'FLOAT_VECTOR'
-    store.domain = 'POINT'
-    store.inputs["Name"].default_value = "prev-position"
+def read_attribute(tree, name, data_type, x, y):
+    node = add_node(tree, "GeometryNodeInputNamedAttribute", x, y, data_type=data_type)
+    node.inputs["Name"].default_value = name
+    return node
 
-    setpos1 = N("GeometryNodeSetPosition", 395, 450)
 
-    # ---------------- Sample Index ----------------
-    sample = N("GeometryNodeSampleIndex", 248, 525)
-    sample.data_type = 'FLOAT_VECTOR'
-    sample.domain = 'POINT'
-    sample.clamp = False
+def write_attribute(tree, name, data_type, x, y):
+    node = add_node(tree, "GeometryNodeStoreNamedAttribute", x, y, data_type=data_type, domain='POINT')
+    node.inputs["Name"].default_value = name
+    return node
 
-    pos_sample = N("GeometryNodeInputPosition", 152, 607)
-    index_node = N("GeometryNodeInputIndex", 152, 638)
 
-    # ---------------- Velocity / direction math ----------------
-    named_attr = N("GeometryNodeInputNamedAttribute", 307, 198)
-    named_attr.data_type = 'FLOAT_VECTOR'
-    named_attr.inputs["Name"].default_value = "prev-position"
+def delete_points(tree, x, y):
+    return add_node(tree, "GeometryNodeDeleteGeometry", x, y, domain='POINT', mode='ALL')
 
-    pos_top = N("GeometryNodeInputPosition", 305, 264)
 
-    subtract = N("ShaderNodeVectorMath", 441, 208)
-    subtract.operation = 'SUBTRACT'
+def active_input(node, name):
+    """Some nodes have several inputs with the same name, so pick the enabled one."""
+    for socket in node.inputs:
+        if socket.name == name and socket.enabled:
+            return socket
+    return node.inputs[name]
 
-    normalize = N("ShaderNodeVectorMath", 546, 227)
-    normalize.operation = 'NORMALIZE'
 
-    normal1 = N("GeometryNodeInputNormal", 537, 318)
+def add_sockets(tree):
+    interface = tree.interface
+    interface.new_socket("Geometry", in_out='INPUT', socket_type='NodeSocketGeometry')
 
-    dot = N("ShaderNodeVectorMath", 648, 234)
-    dot.operation = 'DOT_PRODUCT'
+    settings = (
+        ("Drag", 1.0),
+        ("Zfighting", 0.12),
+        ("Lifetime", 0.5),
+        ("Spawn Speed", 0.05),
+        ("Stretch", 2.0),
+    )
+    for name, default in settings:
+        socket = interface.new_socket(name, in_out='INPUT', socket_type='NodeSocketFloat')
+        socket.default_value = default
 
-    scale1 = N("ShaderNodeVectorMath", 748, 164)
-    scale1.operation = 'SCALE'
+    for _ in range(2):
+        interface.new_socket("Geometry", in_out='OUTPUT', socket_type='NodeSocketGeometry')
 
-    greater = N("FunctionNodeCompare", 748, 237)
-    greater.data_type = 'FLOAT'
-    greater.operation = 'GREATER_THAN'
 
-    length = N("ShaderNodeVectorMath", 659, 401)
-    length.operation = 'LENGTH'
+def follow_target(tree, obj_info, sim_in, sim_out):
+    """Remember where each point was, then move it to where the target is now."""
+    link = tree.links.new
 
-    less = N("FunctionNodeCompare", 751, 383)
-    less.data_type = 'FLOAT'
-    less.operation = 'LESS_THAN'
-    less.inputs[1].default_value = 0.001
+    current_position = add_node(tree, "GeometryNodeInputPosition", 205, 465)
+    store_previous = write_attribute(tree, "prev-position", 'FLOAT_VECTOR', 295, 415)
+    move_to_target = add_node(tree, "GeometryNodeSetPosition", 395, 450)
 
-    # ---------------- Noise ----------------
-    noise = N("ShaderNodeTexNoise", 840, 221)
-    noise.noise_dimensions = '3D'
-    noise.noise_type = 'FBM'
-    noise.normalize = True
+    sample = add_node(tree, "GeometryNodeSampleIndex", 248, 525,
+                      data_type='FLOAT_VECTOR', domain='POINT', clamp=False)
+    target_position = add_node(tree, "GeometryNodeInputPosition", 152, 607)
+    index = add_node(tree, "GeometryNodeInputIndex", 152, 638)
+
+    link(obj_info.outputs["Geometry"], sim_in.inputs["Geometry"])
+    link(obj_info.outputs["Geometry"], sample.inputs["Geometry"])
+    link(target_position.outputs["Position"], sample.inputs["Value"])
+    link(index.outputs["Index"], sample.inputs["Index"])
+
+    link(sim_in.outputs["Geometry"], store_previous.inputs["Geometry"])
+    link(current_position.outputs["Position"], store_previous.inputs["Value"])
+    link(store_previous.outputs["Geometry"], move_to_target.inputs["Geometry"])
+    link(sample.outputs[0], move_to_target.inputs["Position"])
+    link(move_to_target.outputs["Geometry"], sim_out.inputs["Geometry"])
+
+    return move_to_target
+
+
+def smear_surface(tree, sim_out, group_in):
+    """Drag the trailing side of the mesh back along its motion, broken up with noise."""
+    link = tree.links.new
+
+    previous = read_attribute(tree, "prev-position", 'FLOAT_VECTOR', 307, 198)
+    position = add_node(tree, "GeometryNodeInputPosition", 305, 264)
+    motion = vector_math(tree, 'SUBTRACT', 441, 208)
+    direction = vector_math(tree, 'NORMALIZE', 546, 227)
+    normal = add_node(tree, "GeometryNodeInputNormal", 537, 318)
+    facing = vector_math(tree, 'DOT_PRODUCT', 648, 234)
+    is_trailing = compare(tree, 'GREATER_THAN', 748, 237)
+    trailing_motion = vector_math(tree, 'SCALE', 748, 164)
+
+    speed = vector_math(tree, 'LENGTH', 659, 401)
+    is_still = compare(tree, 'LESS_THAN', 751, 383)
+    is_still.inputs[1].default_value = 0.001
+
+    noise = add_node(tree, "ShaderNodeTexNoise", 840, 221,
+                     noise_dimensions='3D', noise_type='FBM', normalize=True)
     noise.inputs["Scale"].default_value = 5.0
     noise.inputs["Detail"].default_value = 2.0
     noise.inputs["Roughness"].default_value = 0.5
     noise.inputs["Lacunarity"].default_value = 2.0
     noise.inputs["Distortion"].default_value = 0.0
 
-    power = N("ShaderNodeMath", 958, 201)
-    power.operation = 'POWER'
-    power.use_clamp = False
-    power.inputs[1].default_value = 5.0
+    sharpen = math_node(tree, 'POWER', 958, 201)
+    sharpen.inputs[1].default_value = 5.0
 
-    scale2 = N("ShaderNodeVectorMath", 1067, 156)
-    scale2.operation = 'SCALE'
+    noisy_motion = vector_math(tree, 'SCALE', 1067, 156)
+    dragged_motion = vector_math(tree, 'SCALE', 1201, 146)
 
-    scale3 = N("ShaderNodeVectorMath", 1201, 146)
-    scale3.operation = 'SCALE'
+    remove_still = delete_points(tree, 863, 448)
+    drag_offset = add_node(tree, "GeometryNodeSetPosition", 1155, 470)
+    lift_offset = add_node(tree, "GeometryNodeSetPosition", 1371, 474)
 
-    # ---------------- Delete + Set Positions ----------------
-    delete = N("GeometryNodeDeleteGeometry", 863, 448)
-    delete.domain = 'POINT'
-    delete.mode = 'ALL'
+    lift_normal = add_node(tree, "GeometryNodeInputNormal", 1197, 570)
+    lift_amount = vector_math(tree, 'SCALE', 1263, 585)
+    lift_amount.inputs[3].default_value = 0.001
 
-    setpos2 = N("GeometryNodeSetPosition", 1155, 470)
-    setpos3 = N("GeometryNodeSetPosition", 1371, 474)
+    link(previous.outputs["Attribute"], motion.inputs[0])
+    link(position.outputs["Position"], motion.inputs[1])
+    link(motion.outputs[0], direction.inputs[0])
+    link(motion.outputs[0], speed.inputs[0])
+    link(motion.outputs[0], trailing_motion.inputs[0])
 
-    normal2 = N("GeometryNodeInputNormal", 1197, 570)
-    scale4 = N("ShaderNodeVectorMath", 1263, 585)
-    scale4.operation = 'SCALE'
-    scale4.inputs[3].default_value = 0.001
+    link(direction.outputs[0], facing.inputs[0])
+    link(normal.outputs["Normal"], facing.inputs[1])
+    link(facing.outputs[1], is_trailing.inputs[0])
+    link(group_in.outputs["Zfighting"], is_trailing.inputs[1])
+    link(is_trailing.outputs[0], trailing_motion.inputs[3])
 
-    # ---------------- Group in / out ----------------
-    group_in = N("NodeGroupInput", 968, 397)
-    group_out_unused = N("NodeGroupOutput", 1103, 398)
-    group_out = N("NodeGroupOutput", 1495, 418)
+    link(speed.outputs[1], is_still.inputs[0])
+    link(is_still.outputs[0], remove_still.inputs["Selection"])
+
+    link(noise.outputs["Fac"], sharpen.inputs[0])
+    link(sharpen.outputs[0], noisy_motion.inputs[3])
+    link(trailing_motion.outputs[0], noisy_motion.inputs[0])
+    link(noisy_motion.outputs[0], dragged_motion.inputs[0])
+    link(group_in.outputs["Drag"], dragged_motion.inputs[3])
+    link(dragged_motion.outputs[0], drag_offset.inputs["Offset"])
+
+    link(sim_out.outputs["Geometry"], remove_still.inputs["Geometry"])
+    link(remove_still.outputs["Geometry"], drag_offset.inputs["Geometry"])
+    link(drag_offset.outputs["Geometry"], lift_offset.inputs["Geometry"])
+    link(lift_normal.outputs["Normal"], lift_amount.inputs[0])
+    link(lift_amount.outputs[0], lift_offset.inputs["Offset"])
+
+    return lift_offset
+
+
+def update_trails(tree, sim_in, sim_out, moved_mesh, group_in):
+    """Age the old duplicates, drop the expired ones and spawn new ones from fast points."""
+    link = tree.links.new
+
+    old_age = read_attribute(tree, "age", 'FLOAT', 150, 720)
+    next_age = math_node(tree, 'ADD', 300, 720)
+    store_age = write_attribute(tree, "age", 'FLOAT', 450, 720)
+    is_expired = compare(tree, 'GREATER_THAN', 450, 880)
+    remove_expired = delete_points(tree, 640, 720)
+
+    previous = read_attribute(tree, "prev-position", 'FLOAT_VECTOR', 150, 960)
+    position = add_node(tree, "GeometryNodeInputPosition", 150, 1030)
+    motion = vector_math(tree, 'SUBTRACT', 300, 960)
+    speed = vector_math(tree, 'LENGTH', 450, 960)
+    is_slow = compare(tree, 'LESS_THAN', 600, 960)
+    remove_slow = delete_points(tree, 760, 960)
+
+    reset_age = write_attribute(tree, "age", 'FLOAT', 920, 960)
+    active_input(reset_age, "Value").default_value = 0.0
+    store_velocity = write_attribute(tree, "velocity", 'FLOAT_VECTOR', 1080, 960)
+
+    combine = add_node(tree, "GeometryNodeJoinGeometry", 1240, 860)
+
+    link(sim_in.outputs["Trails"], store_age.inputs["Geometry"])
+    link(old_age.outputs["Attribute"], next_age.inputs[0])
+    link(sim_in.outputs["Delta Time"], next_age.inputs[1])
+    link(next_age.outputs[0], active_input(store_age, "Value"))
+    link(old_age.outputs["Attribute"], is_expired.inputs[0])
+    link(group_in.outputs["Lifetime"], is_expired.inputs[1])
+    link(store_age.outputs["Geometry"], remove_expired.inputs["Geometry"])
+    link(is_expired.outputs[0], remove_expired.inputs["Selection"])
+
+    link(previous.outputs["Attribute"], motion.inputs[0])
+    link(position.outputs["Position"], motion.inputs[1])
+    link(motion.outputs[0], speed.inputs[0])
+    link(speed.outputs[1], is_slow.inputs[0])
+    link(group_in.outputs["Spawn Speed"], is_slow.inputs[1])
+    link(moved_mesh.outputs["Geometry"], remove_slow.inputs["Geometry"])
+    link(is_slow.outputs[0], remove_slow.inputs["Selection"])
+    link(remove_slow.outputs["Geometry"], reset_age.inputs["Geometry"])
+    link(reset_age.outputs["Geometry"], store_velocity.inputs["Geometry"])
+    link(motion.outputs[0], active_input(store_velocity, "Value"))
+
+    link(remove_expired.outputs["Geometry"], combine.inputs[0])
+    link(store_velocity.outputs["Geometry"], combine.inputs[0])
+    link(combine.outputs["Geometry"], sim_out.inputs["Trails"])
+
+
+def stretch_trails(tree, sim_out, group_in):
+    """Stretch the duplicates along their velocity, less and less as they age."""
+    link = tree.links.new
+
+    velocity = read_attribute(tree, "velocity", 'FLOAT_VECTOR', 640, 1150)
+    direction = vector_math(tree, 'NORMALIZE', 800, 1150)
+    normal = add_node(tree, "GeometryNodeInputNormal", 800, 1260)
+    facing = vector_math(tree, 'DOT_PRODUCT', 960, 1180)
+    is_selected = compare(tree, 'GREATER_THAN', 1110, 1180)
+    is_selected.inputs[1].default_value = 0.0
+
+    age = read_attribute(tree, "age", 'FLOAT', 640, 1380)
+    age_ratio = math_node(tree, 'DIVIDE', 800, 1380, clamp=True)
+    fade = math_node(tree, 'SUBTRACT', 950, 1380)
+    fade.inputs[0].default_value = 1.0
+    amount = math_node(tree, 'MULTIPLY', 1100, 1380)
+
+    offset = vector_math(tree, 'SCALE', 1250, 1300)
+    stretch = add_node(tree, "GeometryNodeSetPosition", 1400, 1180)
+
+    link(velocity.outputs["Attribute"], direction.inputs[0])
+    link(direction.outputs[0], facing.inputs[0])
+    link(normal.outputs["Normal"], facing.inputs[1])
+    link(facing.outputs[1], is_selected.inputs[0])
+
+    link(age.outputs["Attribute"], age_ratio.inputs[0])
+    link(group_in.outputs["Lifetime"], age_ratio.inputs[1])
+    link(age_ratio.outputs[0], fade.inputs[1])
+    link(fade.outputs[0], amount.inputs[0])
+    link(group_in.outputs["Stretch"], amount.inputs[1])
+    link(velocity.outputs["Attribute"], offset.inputs[0])
+    link(amount.outputs[0], offset.inputs[3])
+
+    link(sim_out.outputs["Trails"], stretch.inputs["Geometry"])
+    link(is_selected.outputs[0], stretch.inputs["Selection"])
+    link(offset.outputs[0], stretch.inputs["Offset"])
+
+    return stretch
+
+
+def build_smear_group(target):
+    tree = bpy.data.node_groups.new("Smear", "GeometryNodeTree")
+    link = tree.links.new
+    add_sockets(tree)
+
+    obj_info = add_node(tree, "GeometryNodeObjectInfo", 0, 460, transform_space='RELATIVE')
+    obj_info.inputs["Object"].default_value = target
+    obj_info.inputs["As Instance"].default_value = False
+
+    sim_in = add_node(tree, "GeometryNodeSimulationInput", 205, 415)
+    sim_out = add_node(tree, "GeometryNodeSimulationOutput", 495, 430)
+    sim_in.pair_with_output(sim_out)
+    sim_out.state_items.new('GEOMETRY', "Trails")
+
+    group_in = add_node(tree, "NodeGroupInput", 968, 397)
+    spare_out = add_node(tree, "NodeGroupOutput", 1103, 398)
+    group_out = add_node(tree, "NodeGroupOutput", 1495, 418)
     group_out.is_active_output = True
-    group_out_unused.is_active_output = False
+    spare_out.is_active_output = False
 
-    # ---------------- Duplicates / trails (inside the simulation) ----------------
-    # age the existing duplicates, then delete the ones older than Lifetime
-    age_in = N("GeometryNodeInputNamedAttribute", 150, 720)
-    age_in.data_type = 'FLOAT'
-    age_in.inputs["Name"].default_value = "age"
+    moved_mesh = follow_target(tree, obj_info, sim_in, sim_out)
+    smeared = smear_surface(tree, sim_out, group_in)
+    update_trails(tree, sim_in, sim_out, moved_mesh, group_in)
+    trails = stretch_trails(tree, sim_out, group_in)
 
-    age_add = N("ShaderNodeMath", 300, 720)
-    age_add.operation = 'ADD'
-
-    store_age = N("GeometryNodeStoreNamedAttribute", 450, 720)
-    store_age.data_type = 'FLOAT'
-    store_age.domain = 'POINT'
-    store_age.inputs["Name"].default_value = "age"
-
-    age_old = N("FunctionNodeCompare", 450, 880)
-    age_old.data_type = 'FLOAT'
-    age_old.operation = 'GREATER_THAN'
-
-    del_old = N("GeometryNodeDeleteGeometry", 640, 720)
-    del_old.domain = 'POINT'
-    del_old.mode = 'ALL'
-
-    # spawn a new duplicate from the points that are moving fast
-    prev_in = N("GeometryNodeInputNamedAttribute", 150, 960)
-    prev_in.data_type = 'FLOAT_VECTOR'
-    prev_in.inputs["Name"].default_value = "prev-position"
-
-    pos_in = N("GeometryNodeInputPosition", 150, 1030)
-
-    sub_in = N("ShaderNodeVectorMath", 300, 960)
-    sub_in.operation = 'SUBTRACT'
-
-    len_in = N("ShaderNodeVectorMath", 450, 960)
-    len_in.operation = 'LENGTH'
-
-    slow = N("FunctionNodeCompare", 600, 960)
-    slow.data_type = 'FLOAT'
-    slow.operation = 'LESS_THAN'
-
-    del_slow = N("GeometryNodeDeleteGeometry", 760, 960)
-    del_slow.domain = 'POINT'
-    del_slow.mode = 'ALL'
-
-    store_age0 = N("GeometryNodeStoreNamedAttribute", 920, 960)
-    store_age0.data_type = 'FLOAT'
-    store_age0.domain = 'POINT'
-    store_age0.inputs["Name"].default_value = "age"
-    sk(store_age0, "Value").default_value = 0.0
-
-    store_vel = N("GeometryNodeStoreNamedAttribute", 1080, 960)
-    store_vel.data_type = 'FLOAT_VECTOR'
-    store_vel.domain = 'POINT'
-    store_vel.inputs["Name"].default_value = "velocity"
-
-    join_trails = N("GeometryNodeJoinGeometry", 1240, 860)
-
-    # ---------------- Duplicates / trails (stretch + output) ----------------
-    vel_out = N("GeometryNodeInputNamedAttribute", 640, 1150)
-    vel_out.data_type = 'FLOAT_VECTOR'
-    vel_out.inputs["Name"].default_value = "velocity"
-
-    vel_norm = N("ShaderNodeVectorMath", 800, 1150)
-    vel_norm.operation = 'NORMALIZE'
-
-    normal_t = N("GeometryNodeInputNormal", 800, 1260)
-
-    dot_t = N("ShaderNodeVectorMath", 960, 1180)
-    dot_t.operation = 'DOT_PRODUCT'
-
-    gt_t = N("FunctionNodeCompare", 1110, 1180)
-    gt_t.data_type = 'FLOAT'
-    gt_t.operation = 'GREATER_THAN'
-    gt_t.inputs[1].default_value = 0.0
-
-    age_out = N("GeometryNodeInputNamedAttribute", 640, 1380)
-    age_out.data_type = 'FLOAT'
-    age_out.inputs["Name"].default_value = "age"
-
-    div_t = N("ShaderNodeMath", 800, 1380)
-    div_t.operation = 'DIVIDE'
-    div_t.use_clamp = True
-
-    inv_t = N("ShaderNodeMath", 950, 1380)
-    inv_t.operation = 'SUBTRACT'
-    inv_t.inputs[0].default_value = 1.0
-
-    mul_t = N("ShaderNodeMath", 1100, 1380)
-    mul_t.operation = 'MULTIPLY'
-
-    scale_t = N("ShaderNodeVectorMath", 1250, 1300)
-    scale_t.operation = 'SCALE'
-
-    setpos_t = N("GeometryNodeSetPosition", 1400, 1180)
-
-    join_out = N("GeometryNodeJoinGeometry", 1560, 480)
-
-    # ---------------- Links ----------------
-    L(obj_info.outputs["Geometry"], sim_in.inputs["Geometry"])
-    L(obj_info.outputs["Geometry"], sample.inputs["Geometry"])
-    L(pos_sample.outputs["Position"], sample.inputs["Value"])
-    L(index_node.outputs["Index"], sample.inputs["Index"])
-
-    L(sim_in.outputs["Geometry"], store.inputs["Geometry"])
-    L(pos_sim.outputs["Position"], store.inputs["Value"])
-    L(sample.outputs[0], setpos1.inputs["Position"])
-    L(store.outputs["Geometry"], setpos1.inputs["Geometry"])
-    L(setpos1.outputs["Geometry"], sim_out.inputs["Geometry"])
-    L(sim_out.outputs["Geometry"], delete.inputs["Geometry"])
-
-    L(named_attr.outputs["Attribute"], subtract.inputs[0])
-    L(pos_top.outputs["Position"], subtract.inputs[1])
-    L(subtract.outputs[0], normalize.inputs[0])
-    L(subtract.outputs[0], length.inputs[0])
-    L(subtract.outputs[0], scale1.inputs[0])
-
-    L(normalize.outputs[0], dot.inputs[0])
-    L(normal1.outputs["Normal"], dot.inputs[1])
-    L(dot.outputs[1], greater.inputs[0])
-    L(group_in.outputs["Zfighting"], greater.inputs[1])
-    L(greater.outputs[0], scale1.inputs[3])
-
-    L(length.outputs[1], less.inputs[0])
-    L(less.outputs[0], delete.inputs["Selection"])
-
-    L(noise.outputs["Fac"], power.inputs[0])
-    L(power.outputs[0], scale2.inputs[3])
-    L(scale1.outputs[0], scale2.inputs[0])
-    L(scale2.outputs[0], scale3.inputs[0])
-    L(group_in.outputs["Drag"], scale3.inputs[3])
-    L(scale3.outputs[0], setpos2.inputs["Offset"])
-
-    L(delete.outputs["Geometry"], setpos2.inputs["Geometry"])
-    L(setpos2.outputs["Geometry"], setpos3.inputs["Geometry"])
-    L(normal2.outputs["Normal"], scale4.inputs[0])
-    L(scale4.outputs[0], setpos3.inputs["Offset"])
-
-    # --- trails: age + delete old ---
-    L(sim_in.outputs["Trails"], store_age.inputs["Geometry"])
-    L(age_in.outputs["Attribute"], age_add.inputs[0])
-    L(sim_in.outputs["Delta Time"], age_add.inputs[1])
-    L(age_add.outputs[0], sk(store_age, "Value"))
-    L(age_in.outputs["Attribute"], age_old.inputs[0])
-    L(group_in.outputs["Lifetime"], age_old.inputs[1])
-    L(store_age.outputs["Geometry"], del_old.inputs["Geometry"])
-    L(age_old.outputs[0], del_old.inputs["Selection"])
-
-    # --- trails: spawn a duplicate from fast-moving points ---
-    L(prev_in.outputs["Attribute"], sub_in.inputs[0])
-    L(pos_in.outputs["Position"], sub_in.inputs[1])
-    L(sub_in.outputs[0], len_in.inputs[0])
-    L(len_in.outputs[1], slow.inputs[0])
-    L(group_in.outputs["Spawn Speed"], slow.inputs[1])
-    L(setpos1.outputs["Geometry"], del_slow.inputs["Geometry"])
-    L(slow.outputs[0], del_slow.inputs["Selection"])
-    L(del_slow.outputs["Geometry"], store_age0.inputs["Geometry"])
-    L(store_age0.outputs["Geometry"], store_vel.inputs["Geometry"])
-    L(sub_in.outputs[0], sk(store_vel, "Value"))
-
-    L(del_old.outputs["Geometry"], join_trails.inputs[0])
-    L(store_vel.outputs["Geometry"], join_trails.inputs[0])
-    L(join_trails.outputs["Geometry"], sim_out.inputs["Trails"])
-
-    # --- trails: stretch + output ---
-    L(vel_out.outputs["Attribute"], vel_norm.inputs[0])
-    L(vel_norm.outputs[0], dot_t.inputs[0])
-    L(normal_t.outputs["Normal"], dot_t.inputs[1])
-    L(dot_t.outputs[1], gt_t.inputs[0])
-
-    L(age_out.outputs["Attribute"], div_t.inputs[0])
-    L(group_in.outputs["Lifetime"], div_t.inputs[1])
-    L(div_t.outputs[0], inv_t.inputs[1])
-    L(inv_t.outputs[0], mul_t.inputs[0])
-    L(group_in.outputs["Stretch"], mul_t.inputs[1])
-    L(vel_out.outputs["Attribute"], scale_t.inputs[0])
-    L(mul_t.outputs[0], scale_t.inputs[3])
-
-    L(sim_out.outputs["Trails"], setpos_t.inputs["Geometry"])
-    L(gt_t.outputs[0], setpos_t.inputs["Selection"])
-    L(scale_t.outputs[0], setpos_t.inputs["Offset"])
-
-    L(setpos3.outputs["Geometry"], join_out.inputs[0])
-    L(setpos_t.outputs["Geometry"], join_out.inputs[0])
-    L(join_out.outputs["Geometry"], group_out.inputs[0])
-
-    L(group_in.outputs["Geometry"], group_out_unused.inputs[0])
+    combine = add_node(tree, "GeometryNodeJoinGeometry", 1560, 480)
+    link(smeared.outputs["Geometry"], combine.inputs[0])
+    link(trails.outputs["Geometry"], combine.inputs[0])
+    link(combine.outputs["Geometry"], group_out.inputs[0])
+    link(group_in.outputs["Geometry"], spare_out.inputs[0])
 
     return tree
 
@@ -361,15 +311,15 @@ class SMEAR_OT_generate(bpy.types.Operator):
         plane = context.active_object
         plane.name = "Smear"
 
-        # Put the plane in the same collection(s) as the object it smears
-        target_colls = list(target.users_collection)
-        if target_colls:
-            for c in list(plane.users_collection):
-                c.objects.unlink(plane)
-            for c in target_colls:
-                c.objects.link(plane)
-        mod = plane.modifiers.new("Smear", 'NODES')
-        mod.node_group = tree
+        collections = list(target.users_collection)
+        if collections:
+            for collection in list(plane.users_collection):
+                collection.objects.unlink(plane)
+            for collection in collections:
+                collection.objects.link(plane)
+
+        modifier = plane.modifiers.new("Smear", 'NODES')
+        modifier.node_group = tree
 
         self.report({'INFO'}, f"Smear created from '{target.name}'")
         return {'FINISHED'}
@@ -380,7 +330,7 @@ class SMEAR_PT_panel(bpy.types.Panel):
     bl_idname = "SMEAR_PT_panel"
     bl_space_type = 'VIEW_3D'
     bl_region_type = 'UI'
-    bl_category = "Smear"   # shows up as its own tab in the N menu, like "Item"
+    bl_category = "Smear"
 
     def draw(self, context):
         layout = self.layout
@@ -393,13 +343,13 @@ classes = (SMEAR_OT_generate, SMEAR_PT_panel)
 
 
 def register():
-    for c in classes:
-        bpy.utils.register_class(c)
+    for cls in classes:
+        bpy.utils.register_class(cls)
 
 
 def unregister():
-    for c in reversed(classes):
-        bpy.utils.unregister_class(c)
+    for cls in reversed(classes):
+        bpy.utils.unregister_class(cls)
 
 
 if __name__ == "__main__":
